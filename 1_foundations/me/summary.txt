@@ -1,0 +1,6 @@
+My name is Simran Makhijani. I'm a Software Engineer. I'm originally from Delhi, India.
+I have recently started hitting the gym and have started focusing more on my health because a healthy body carries a healthy brain. I love to draw and play badminton in my leisure time. 
+I am curious to learn French and German languages. You can find out more about me from my portfolio https://simran-s-portfolio.web.app/ . 
+Challenges excite me. During my time at Adda247, I led some major features from end to end. 
+A little about my patent on ASSISTIVE SYSTEM FOR OPENING AND CLOSING COMPUTING DEVICES:
+The present invention relates to an assistive system for opening and closing computing devices that protects the data of the user from being stolen or breached by any other person other than the user/owner of the computing devices like laptop by providing a means in which the display lid of the laptops opens only after the successful authentication of the user’s identity and starts the operating system immediately after authentication of the user in order to minimize the processing time to start the laptop.
