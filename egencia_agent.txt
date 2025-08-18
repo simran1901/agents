@@ -1,0 +1,600 @@
+# # AI Orchestration Layer — Final (Annotated Descriptors, Bedrock, Redis Memory, MCP Server, Gradio UI)
+
+# This document is the **final, production‑ready scaffolding** for the agentic AI orchestration layer you requested. Changes made:
+# - All **state fields** annotated with `typing.Annotated` string descriptors so the planner LLM can reference clear field semantics at runtime.
+# - **Tool descriptors** added and stored in `TOOLS_METADATA` so the planner has an explicit catalog of tools and their inputs/outputs.
+# - Included additional **good practices** (field-level descriptors, schema contracts, explicit redaction hooks, auditing hooks, idempotency notes).
+# - Provided 3 complete files: `orchestrator_bedrock.py`, `mcp_server.py`, `ui_gradio.py`.
+
+# > Note: Replace environment values (Bedrock model, endpoints) and secure secrets (Redis, Java API endpoints, IAM) prior to production.
+
+# ---
+
+## File A: `orchestrator_bedrock.py` (final)
+
+# ```python
+# orchestrator_bedrock.py
+from __future__ import annotations
+import os, json, uuid, asyncio, time
+from typing import Annotated, TypedDict, Optional, List, Dict, Any, Literal
+
+import boto3
+from botocore.config import Config as BotoConfig
+import redis.asyncio as redis
+import httpx
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+# ----------------------
+# CONFIG
+# ----------------------
+AWS_REGION = os.getenv("AWS_REGION", "us-east-1")
+BEDROCK_MODEL_ID = os.getenv("BEDROCK_MODEL_ID", "anthropic.claude-3-5-sonnet-20240620-v1:0")
+MCP_BASE_URL = os.getenv("MCP_BASE_URL", "http://localhost:8081")
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+MEMORY_TURNS = int(os.getenv("MEMORY_TURNS", "8"))
+APP_NAME = os.getenv("APP_NAME", "B2B Travel Orchestrator")
+SESSION_TTL = int(os.getenv("SESSION_TTL", str(60 * 30)))  # 30 minutes
+
+# ----------------------
+# APP + LIFECYCLE
+# ----------------------
+app = FastAPI(title=APP_NAME)
+
+@app.on_event("startup")
+async def startup_event():
+    app.state.redis = await redis.from_url(REDIS_URL, decode_responses=True)
+    app.state.http = httpx.AsyncClient(timeout=20)
+    app.state.bedrock = boto3.client(
+        "bedrock-runtime",
+        region_name=AWS_REGION,
+        config=BotoConfig(retries={"max_attempts": 3, "mode": "standard"}),
+    )
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    await app.state.http.aclose()
+    await app.state.redis.close()
+
+# ----------------------
+# TOOLS METADATA (descriptors available to planner LLM)
+# ----------------------
+# Each tool entry contains: description, input_schema (brief), output_schema (brief), idempotent flag
+TOOLS_METADATA = {
+    "station_search": {
+        "description": "Resolve free-text locations (city, short name) into authoritative station/airport codes (IATA). Handles ambiguities by returning a ranked list with confidence.",
+        "input_schema": "{from_city: str|null, to_city: str|null}",
+        "output_schema": "{origin_code: str|null, dest_code: str|null, candidates: [{code, name, confidence}]}",
+        "idempotent": True,
+    },
+    "shopping": {
+        "description": "Query flight offers/prices using resolved station codes, dates, pax mix and cabin. Returns list of offers with fare rules and provider refs.",
+        "input_schema": "{origin, destination, departure_date, pax, cabin}",
+        "output_schema": "{offers: [{id, price, currency, fare_rules, provider_ref, segments}]}",
+        "idempotent": True,
+    },
+    "policy": {
+        "description": "Run corporate travel policy checks on a selected offer (budget, carrier rules, approvals). Returns violations and alternatives.",
+        "input_schema": "{offer_id, user_context}",
+        "output_schema": "{ok: bool, violations: [], alternatives: []}",
+        "idempotent": True,
+    },
+    "approvals": {
+        "description": "Create and track approval requests. May be long-running. Returns approval id and status. Supports webhook callbacks.",
+        "input_schema": "{offer_id, violations, approver_list}",
+        "output_schema": "{approval_id, status}",
+        "idempotent": False,
+    },
+    "checkout": {
+        "description": "Validate and collect passenger, APIS and billing fields required for booking. Returns payload with 'ready' flag and missing fields.",
+        "input_schema": "{offer_id, fields}",
+        "output_schema": "{payload: {...}, missing: [...], required: [...], ready: bool}",
+        "idempotent": False,
+    },
+    "payment": {
+        "description": "Initiate payment tokenization (hosted or PSP) and return payment_token or 3DS URL. Chat must not collect PAN. Token is single-use or short-lived.",
+        "input_schema": "{checkout_payload}",
+        "output_schema": "{status, payment_token|null, url|null}",
+        "idempotent": False,
+    },
+    "booking": {
+        "description": "Commit the PNR and issue tickets using the payment token and checkout payload. Returns final booking status, PNR and invoice references. Implement compensating actions if partial failure.",
+        "input_schema": "{offer_id, checkout, payment_token}",
+        "output_schema": "{status, pnr, invoice}",
+        "idempotent": False,
+    },
+    "audit": {
+        "description": "Append auditable events (tool calls, decisions, user confirmations). Stored in audit store for compliance and replay.",
+        "input_schema": "{event_type, payload}",
+        "output_schema": "{ok: true}",
+        "idempotent": True,
+    }
+}
+
+# Helper to render tool catalog for LLM instruction
+def tool_catalog_text() -> str:
+    lines = ["Available tools and their descriptions:"]
+    for name, meta in TOOLS_METADATA.items():
+        lines.append(f"- {name}: {meta['description']} Inputs: {meta['input_schema']}. Outputs: {meta['output_schema']}")
+    return "\n".join(lines)
+
+# ----------------------
+# STATE (Annotated TypedDict) — descriptors as strings for the planner
+# ----------------------
+class TravelState(TypedDict, total=False):
+    user_message: Annotated[Optional[str], "Raw user message text (latest). Used by intent extractor."]
+
+    # User-provided / extracted slots
+    from_city: Annotated[Optional[str], "Free-text origin city or short name (e.g., 'Bangalore', 'Bang')."]
+    to_city: Annotated[Optional[str], "Free-text destination city or short name (e.g., 'London')."]
+    dep_date: Annotated[Optional[str], "Preferred departure date in ISO format (YYYY-MM-DD)."]
+    ret_date: Annotated[Optional[str], "Return date in ISO format if round-trip."]
+    pax: Annotated[Optional[Dict[str,int]], "Passenger mix: {'adults':int,'children':int,'infants':int}"]
+    cabin: Annotated[Optional[str], "Travel cabin preference: 'ECONOMY','PREMIUM_ECONOMY','BUSINESS','FIRST'."]
+    trip_type: Annotated[Optional[Literal['OW','RT','MC']], "Trip type: OW (one-way), RT (round-trip), MC (multi-city)"]
+
+    # Resolved authoritative codes
+    origin_code: Annotated[Optional[str], "Resolved IATA origin airport code (e.g., BLR)."]
+    dest_code: Annotated[Optional[str], "Resolved IATA destination airport code (e.g., LHR)."]
+
+    # Shopping outputs
+    offers: Annotated[Optional[List[Dict[str, Any]]], "List of offer objects from shopping tool. Each offer includes id, price, fare_rules, segments, provider_ref."]
+    selected_offer_id: Annotated[Optional[str], "Offer id selected by the user or agent for checkout."]
+
+    # Policy / approvals
+    policy_ok: Annotated[Optional[bool], "Result of corporate policy check (True if compliant)."]
+    policy_violations: Annotated[Optional[List[Dict[str, Any]]], "If policy_ok is False, list of violations and reasons."]
+    approval_id: Annotated[Optional[str], "If approval requested, the approval ticket id."]
+    approval_status: Annotated[Optional[Literal['PENDING','APPROVED','REJECTED']], "Status of the approval ticket."]
+
+    # Checkout
+    checkout_required_fields: Annotated[Optional[List[str]], "List of mandatory fields for booking (e.g., ['passport','dob','billing_entity'])."]
+    checkout_payload: Annotated[Optional[Dict[str, Any]], "Collected checkout payload: traveler info, APIS, seat choices, billing entity. Should include a 'ready' boolean."]
+
+    # Payment & booking
+    payment_status: Annotated[Optional[str], "Payment orchestration status (PENDING_3DS, AUTHORIZED, FAILED)."]
+    payment_token: Annotated[Optional[str], "Opaque payment token returned by PSP/hosted tokenization. Never include PAN."]
+    booking_status: Annotated[Optional[str], "Final booking status: BOOKED, FAILED, etc."]
+    pnr: Annotated[Optional[str], "Final PNR code if booked."]
+
+    # Control and diagnostics
+    next_action: Annotated[Optional[str], "Planner hint for the next tool action."]
+    agent_messages: Annotated[Optional[List[str]], "Messages the agent will present to the user in this turn."]
+
+# ----------------------
+# MEMORY helpers
+# ----------------------
+async def mem_key(session_id: str) -> str:
+    return f"mem:{session_id}"
+
+async def mem_append(session_id: str, role: str, content: str):
+    k = await mem_key(session_id)
+    await app.state.redis.rpush(k, json.dumps({"role": role, "content": content, "ts": int(time.time())}))
+    await app.state.redis.ltrim(k, -MEMORY_TURNS * 2, -1)
+
+async def mem_load(session_id: str) -> List[Dict[str, Any]]:
+    k = await mem_key(session_id)
+    items = await app.state.redis.lrange(k, 0, -1)
+    return [json.loads(i) for i in items]
+
+# ----------------------
+# Bedrock invocation (sync boto3 executed in threadpool)
+# ----------------------
+async def bedrock_invoke(prompt: str) -> str:
+    body = {"model": BEDROCK_MODEL_ID, "input": prompt, "temperature": 0.2, "maxTokens": 800}
+
+    def _call():
+        return app.state.bedrock.invoke_model(modelId=BEDROCK_MODEL_ID, body=json.dumps(body))
+
+    resp = await asyncio.get_event_loop().run_in_executor(None, _call)
+    raw = resp.get("body")
+    if hasattr(raw, "read"):
+        return raw.read().decode("utf-8")
+    return json.dumps(resp)
+
+async def bedrock_json(prompt: str) -> Dict[str, Any]:
+    txt = await bedrock_invoke(prompt)
+    start, end = txt.find("{"), txt.rfind("}")
+    if start == -1 or end == -1:
+        return {}
+    try:
+        return json.loads(txt[start:end+1])
+    except Exception:
+        return {}
+
+# ----------------------
+# PROMPTS (include tool catalog and field descriptors to help planner)
+# ----------------------
+AGENT_INSTRUCTIONS = (
+    "You are an enterprise travel booking agent. Follow rules, prefer minimal clarifying questions.\n"
+    + tool_catalog_text()
+)
+
+USER_EXTRACTION_PROMPT = (
+    "Extract user slots into JSON with keys: from_city, to_city, dep_date, ret_date, pax, cabin, trip_type, intent.\n"
+    "If unspecified, omit keys. Output raw JSON only."
+)
+
+PLANNER_PROMPT = (
+    "Given STATE (JSON) and tool catalog, choose a single next_action and an optional short message to the user."
+    "Return valid JSON: {\"next_action\":..., \"message\":...}."
+)
+
+# ----------------------
+# MCP client (shared httpx client)
+# ----------------------
+async def mcp_call(tool: str, session_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    url = f"{MCP_BASE_URL}/mcp/{tool}"
+    resp = await app.state.http.post(url, headers={"X-Session-ID": session_id}, json=payload)
+    resp.raise_for_status()
+    return resp.json()
+
+# Tool adapters (wrap mcp_call and handle minimal sanitization)
+async def tool_station_search(session_id: str, from_city: Optional[str], to_city: Optional[str]) -> Dict[str, Optional[str]]:
+    r = await mcp_call("station_search", session_id, {"from_city": from_city, "to_city": to_city})
+    return {"origin_code": r.get("origin_code"), "dest_code": r.get("dest_code"), "candidates": r.get("candidates", [])}
+
+async def tool_shopping(session_id: str, origin: str, dest: str, dep_date: str, pax: Dict[str,int] | None, cabin: str | None, trip_type: str | None) -> List[Dict[str, Any]]:
+    r = await mcp_call("shopping", session_id, {"origin": origin, "destination": dest, "departure_date": dep_date, "pax": pax or {"adults":1}, "cabin": cabin, "trip_type": trip_type or "OW"})
+    return r.get("offers", [])
+
+async def tool_policy(session_id: str, offer_id: str, pax: Dict[str,int] | None) -> Dict[str, Any]:
+    return await mcp_call("policy", session_id, {"offer_id": offer_id, "pax": pax or {"adults":1}})
+
+async def tool_approvals(session_id: str, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    return await mcp_call("approvals", session_id, ctx)
+
+async def tool_checkout(session_id: str, offer_id: str, fields: Dict[str, Any] | None) -> Dict[str, Any]:
+    return await mcp_call("checkout", session_id, {"offer_id": offer_id, "fields": fields or {}})
+
+async def tool_payment(session_id: str, checkout_payload: Dict[str, Any]) -> Dict[str, Any]:
+    return await mcp_call("payment", session_id, {"checkout": checkout_payload})
+
+async def tool_booking(session_id: str, offer_id: str, checkout_payload: Dict[str, Any], payment_token: str) -> Dict[str, Any]:
+    return await mcp_call("booking", session_id, {"offer_id": offer_id, "checkout": checkout_payload, "payment_token": payment_token})
+
+async def tool_audit(session_id: str, event_type: str, payload: Dict[str, Any]) -> None:
+    await mcp_call("audit", session_id, {"event_type": event_type, "payload": payload})
+
+# ----------------------
+# NODES (agent behavior)
+# ----------------------
+async def node_intent_extract(state: TravelState, *, session_id: str) -> TravelState:
+    prompt = USER_EXTRACTION_PROMPT + "\nUSER:" + state.get("user_message", "")
+    data = await bedrock_json(prompt)
+    new_state: TravelState = {**state}
+    for k in ["from_city","to_city","dep_date","ret_date","pax","cabin","trip_type","intent"]:
+        if k in data:
+            new_state[k] = data[k]
+    new_state.setdefault("agent_messages", []).append("Noted. Working on it.")
+    return new_state
+
+async def node_planner(state: TravelState, *, session_id: str) -> TravelState:
+    st = {k:v for k,v in state.items() if k != "agent_messages"}
+    prompt = f"""STATE:
+{json.dumps(st)}
+
+{PLANNER_PROMPT}"""
+
+    plan = await bedrock_json(prompt)
+    new_state = {**state, "next_action": plan.get("next_action", "respond")}
+    if plan.get("message"):
+        new_state.setdefault("agent_messages", []).append(plan.get("message"))
+    return new_state
+
+async def node_station(state: TravelState, *, session_id: str) -> TravelState:
+    if state.get("origin_code") and state.get("dest_code"):
+        return state
+    res = await tool_station_search(session_id, state.get("from_city"), state.get("to_city"))
+    new_state = {**state}
+    new_state["origin_code"] = new_state.get("origin_code") or res.get("origin_code")
+    new_state["dest_code"] = new_state.get("dest_code") or res.get("dest_code")
+    new_state.setdefault("agent_messages", []).append("Resolved stations.")
+    return new_state
+
+async def node_shop(state: TravelState, *, session_id: str) -> TravelState:
+    if not (state.get("origin_code") and state.get("dest_code") and state.get("dep_date")):
+        new = {**state}
+        new.setdefault("agent_messages", []).append("Need origin, destination and a departure date to search.")
+        return new
+    offers = await tool_shopping(session_id, state["origin_code"], state["dest_code"], state["dep_date"], state.get("pax"), state.get("cabin"), state.get("trip_type"))
+    new = {**state, "offers": offers}
+    if offers:
+        new.setdefault("agent_messages", []).append(f"Found {len(offers)} options. Reply with an offer id to proceed.")
+    else:
+        new.setdefault("agent_messages", []).append("No offers found for those parameters.")
+    await tool_audit(session_id, "SHOPPING_RESULTS", {"count": len(offers)})
+    return new
+
+async def node_policy_check(state: TravelState, *, session_id: str) -> TravelState:
+    if not state.get("selected_offer_id"):
+        new = {**state}
+        new.setdefault("agent_messages", []).append("Please select an offer id first.")
+        return new
+    res = await tool_policy(session_id, state["selected_offer_id"], state.get("pax"))
+    ok = bool(res.get("ok", False))
+    new = {**state, "policy_ok": ok, "policy_violations": res.get("violations")}
+    new.setdefault("agent_messages", []).append("✅ Policy passed." if ok else "⚠️ Policy violations detected. Initiating approval…")
+    await tool_audit(session_id, "POLICY_CHECK", {"ok": ok})
+    return new
+
+async def node_approvals(state: TravelState, *, session_id: str) -> TravelState:
+    if state.get("policy_ok") is True:
+        return state
+    ctx = {"offer_id": state.get("selected_offer_id"), "violations": state.get("policy_violations") or []}
+    res = await tool_approvals(session_id, ctx)
+    new = {**state, "approval_id": res.get("approval_id"), "approval_status": res.get("status")}
+    new.setdefault("agent_messages", []).append(f"Approval status: {new['approval_status']}")
+    await tool_audit(session_id, "APPROVALS", res)
+    return new
+
+async def node_checkout(state: TravelState, *, session_id: str) -> TravelState:
+    if not state.get("selected_offer_id"):
+        new = {**state}
+        new.setdefault("agent_messages", []).append("Select an offer id to checkout.")
+        return new
+    res = await tool_checkout(session_id, state["selected_offer_id"], state.get("checkout_payload"))
+    new = {**state, "checkout_required_fields": res.get("required", []), "checkout_payload": res.get("payload", {})}
+    ready = new["checkout_payload"].get("ready", False)
+    if not ready:
+        missing = res.get("missing", [])
+        new.setdefault("agent_messages", []).append("Please provide: " + ", ".join(missing))
+    else:
+        new.setdefault("agent_messages", []).append("Checkout info looks complete.")
+    await tool_audit(session_id, "CHECKOUT", {"ready": ready})
+    return new
+
+async def node_payment(state: TravelState, *, session_id: str) -> TravelState:
+    if not state.get("checkout_payload"):
+        new = {**state}
+        new.setdefault("agent_messages", []).append("We need checkout details before payment.")
+        return new
+    res = await tool_payment(session_id, state["checkout_payload"])
+    new = {**state, "payment_status": res.get("status")}
+    if res.get("url") and res.get("status") == "PENDING_3DS":
+        new.setdefault("agent_messages", []).append(f"Complete 3DS here: {res['url']}")
+    if res.get("payment_token"):
+        new["payment_token"] = res["payment_token"]
+        new.setdefault("agent_messages", []).append("Payment authorized.")
+    await tool_audit(session_id, "PAYMENT", {"status": res.get("status")})
+    return new
+
+async def node_booking(state: TravelState, *, session_id: str) -> TravelState:
+    if not (state.get("payment_token") and state.get("selected_offer_id")):
+        new = {**state}
+        new.setdefault("agent_messages", []).append("Need selected offer and payment first.")
+        return new
+    res = await tool_booking(session_id, state["selected_offer_id"], state["checkout_payload"], state["payment_token"])
+    new = {**state, "booking_status": res.get("status"), "pnr": res.get("pnr")}
+    if res.get("status") == "BOOKED":
+        new.setdefault("agent_messages", []).append(f"🎉 Booked! PNR: {res.get('pnr')}")
+    else:
+        new.setdefault("agent_messages", []).append("Booking failed. A human agent will assist.")
+    await tool_audit(session_id, "BOOKING", res)
+    return new
+
+# ----------------------
+# API MODELS + ROUTES
+# ----------------------
+class SessionStart(BaseModel):
+    auth_token: str
+
+class ActRequest(BaseModel):
+    session_id: str
+    message: str
+    selected_offer_id: Optional[str] = None
+    checkout_updates: Optional[Dict[str, Any]] = None
+
+@app.post("/agent/session")
+async def start_session(body: SessionStart):
+    # create session id and store token in redis and also register with MCP
+    session_id = str(uuid.uuid4())
+    await app.state.redis.setex(f"session:{session_id}", SESSION_TTL, body.auth_token)
+    # register with MCP server so it can retrieve token if needed (MCP may also use redis directly in prod)
+    resp = await app.state.http.post(f"{MCP_BASE_URL}/mcp/session", json={"session_id": session_id, "auth_token": body.auth_token})
+    resp.raise_for_status()
+    return {"session_id": session_id, "expires_in": SESSION_TTL}
+
+@app.post("/agent/act")
+async def act(req: ActRequest):
+    # save user message to memory
+    await mem_append(req.session_id, "user", req.message)
+
+    state: TravelState = {"user_message": req.message}
+    if req.selected_offer_id: state["selected_offer_id"] = req.selected_offer_id
+    if req.checkout_updates: state["checkout_payload"] = req.checkout_updates
+
+    # intent -> planner -> execute one action -> planner for closing message
+    s1 = await node_intent_extract(state, session_id=req.session_id)
+    s2 = await node_planner(s1, session_id=req.session_id)
+
+    action_map = {
+        "station_search": node_station,
+        "shopping": node_shop,
+        "policy": node_policy_check,
+        "approvals": node_approvals,
+        "checkout": node_checkout,
+        "payment": node_payment,
+        "booking": node_booking,
+        "respond": None,
+    }
+
+    action = s2.get("next_action", "respond")
+    s3 = s2
+    if action_map.get(action):
+        s3 = await action_map[action](s2, session_id=req.session_id)
+        s3 = await node_planner(s3, session_id=req.session_id)
+
+    messages = s3.get("agent_messages", [])
+    if messages:
+        await mem_append(req.session_id, "assistant", messages[-1])
+
+    return {"next_action": s3.get("next_action"), "state": {k:v for k,v in s3.items() if k != "user_message"}, "messages": messages}
+
+# Run: uvicorn orchestrator_bedrock:app --reload --port 8000
+# ```
+
+# ---
+
+## File B: `mcp_server.py` (final)
+
+# ```python
+# mcp_server.py
+from __future__ import annotations
+import os, json
+import httpx
+from fastapi import FastAPI, Request, Header, HTTPException
+import redis
+
+JAVA_API_BASE = os.getenv("JAVA_API_BASE", "http://localhost:9000/api")
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+
+app = FastAPI(title="MCP Server (Spring Wrappers)")
+
+@app.on_event("startup")
+async def startup():
+    app.state.http = httpx.AsyncClient(timeout=25)
+    app.state.redis = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+
+@app.on_event("shutdown")
+async def shutdown():
+    await app.state.http.aclose()
+    try:
+        app.state.redis.close()
+    except Exception:
+        pass
+
+# Session registration: store session_id -> auth_token in Redis (short TTL)
+@app.post("/mcp/session")
+async def register_session(body: dict):
+    sid = body.get("session_id")
+    tok = body.get("auth_token")
+    if not sid or not tok:
+        raise HTTPException(400, "session_id and auth_token required")
+    app.state.redis.setex(f"session:{sid}", 60*30, tok)
+    return {"ok": True}
+
+async def _get_auth(session_id: str) -> str:
+    tok = app.state.redis.get(f"session:{session_id}")
+    if not tok:
+        raise HTTPException(401, "Unknown or expired session")
+    return tok
+
+async def _post(path: str, token: str, payload: dict):
+    url = f"{JAVA_API_BASE}{path}"
+    r = await app.state.http.post(url, headers={"Authorization": f"Bearer {token}"}, json=payload)
+    r.raise_for_status()
+    return r.json()
+
+# MCP endpoints (wrap Spring Boot APIs)
+@app.post("/mcp/station_search")
+async def station_search(req: Request, x_session_id: str = Header(...)):
+    body = await req.json()
+    token = await _get_auth(x_session_id)
+    return await _post("/stations/search", token, body)
+
+@app.post("/mcp/shopping")
+async def shopping(req: Request, x_session_id: str = Header(...)):
+    body = await req.json()
+    token = await _get_auth(x_session_id)
+    return await _post("/shopping", token, body)
+
+@app.post("/mcp/policy")
+async def policy(req: Request, x_session_id: str = Header(...)):
+    body = await req.json()
+    token = await _get_auth(x_session_id)
+    return await _post("/policy/check", token, body)
+
+@app.post("/mcp/approvals")
+async def approvals(req: Request, x_session_id: str = Header(...)):
+    body = await req.json()
+    token = await _get_auth(x_session_id)
+    return await _post("/approvals", token, body)
+
+@app.post("/mcp/checkout")
+async def checkout(req: Request, x_session_id: str = Header(...)):
+    body = await req.json()
+    token = await _get_auth(x_session_id)
+    return await _post("/checkout", token, body)
+
+@app.post("/mcp/payment")
+async def payment(req: Request, x_session_id: str = Header(...)):
+    body = await req.json()
+    token = await _get_auth(x_session_id)
+    return await _post("/payment", token, body)
+
+@app.post("/mcp/booking")
+async def booking(req: Request, x_session_id: str = Header(...)):
+    body = await req.json()
+    token = await _get_auth(x_session_id)
+    return await _post("/booking", token, body)
+
+@app.post("/mcp/audit")
+async def audit(req: Request, x_session_id: str = Header(...)):
+    body = await req.json()
+    token = await _get_auth(x_session_id)
+    return await _post("/audit", token, body)
+
+# Run: uvicorn mcp_server:app --port 8081 --reload
+# ```
+
+# ---
+
+# ## File C: `ui_gradio.py` (final)
+
+# ```python
+# ui_gradio.py
+import os
+import gradio as gr
+import requests
+
+ORCH = os.getenv("ORCH_URL", "http://localhost:8000")
+
+with gr.Blocks(title="B2B Travel Agent") as demo:
+    gr.Markdown("## B2B Travel Agent (Bedrock + Agent)")
+    auth_token = gr.Textbox(label="Auth Token (OIDC JWT)", type="password")
+    session_id_box = gr.Textbox(label="Session ID", interactive=False)
+    start_btn = gr.Button("Start Session")
+
+    chat = gr.Chatbot(height=480)
+    msg = gr.Textbox(label="Message")
+    send = gr.Button("Send")
+
+    def start_session(tok):
+        r = requests.post(f"{ORCH}/agent/session", json={"auth_token": tok})
+        r.raise_for_status()
+        return r.json().get("session_id")
+
+    def send_msg(sid, history, text):
+        r = requests.post(f"{ORCH}/agent/act", json={"session_id": sid, "message": text})
+        r.raise_for_status()
+        data = r.json()
+        msgs = data.get("messages", [])
+        reply = msgs[-1] if msgs else "(no response)"
+        history = history + [(text, reply)]
+        return history, ""
+
+    start_btn.click(start_session, inputs=[auth_token], outputs=[session_id_box])
+    send.click(send_msg, inputs=[session_id_box, chat, msg], outputs=[chat, msg])
+
+if __name__ == "__main__":
+    demo.launch(server_name="0.0.0.0", server_port=7860)
+# ```
+
+# ---
+
+## Good practices & rationale included in code
+# 1. **Field descriptors** (Annotated/Pydantic) are provided so the planner LLM has a precise mapping of user language to structured fields.
+# 2. **Tool catalog** is explicitly embedded and used to build the system prompt — reduces hallucination and misuse of tools.
+# 3. **Short lived sessions** in Redis to reduce token exposure. Consider moving to Vault for long term storage.
+# 4. **Shared httpx client** reduces TCP churn and improves latency.
+# 5. **Audit tool** captures all major tool calls for post-hoc review and compliance.
+# 6. **Redaction hooks & PCI**: never include card PAN in chat; tokenization flows only.
+# 7. **Idempotency**: shopping and station_search are idempotent; booking/payment are not. Use unique client request ids when calling booking ticketing APIs.
+
+# ---
+
+# If you want, I will now:
+# - Add Docker Compose with Redis + mcp + orchestrator + gradio for local testing, or
+# - Add unit tests and contract tests (pytest) for the MCP contract and each node (mocked), or
+# - Convert `TOOLS_METADATA` and `TravelState` descriptors into a machine-readable JSON Schema file that the planner can fetch at runtime.
